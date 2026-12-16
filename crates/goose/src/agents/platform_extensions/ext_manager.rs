@@ -465,6 +465,7 @@ mod tests {
             providers: manager.platform_context().providers.clone(),
             session_manager: manager.platform_context().session_manager.clone(),
             scheduler: None,
+            task_registry: manager.task_registry.clone(),
         })
         .unwrap()
     }
