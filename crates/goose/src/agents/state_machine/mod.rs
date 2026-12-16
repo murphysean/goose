@@ -22,6 +22,7 @@ mod ops_status;
 mod ops_stop_hook;
 mod ops_subagent;
 mod ops_subdirectory_hints;
+mod ops_task_notification;
 mod ops_thinking_recovery;
 mod ops_tool_pair_compaction;
 mod ops_toolcalling;
@@ -73,6 +74,7 @@ pub(super) use ops_status::StatusOperation;
 pub(super) use ops_stop_hook::{StopHookOperation, DEFAULT_BLOCK_CAP};
 pub(super) use ops_subagent::DELEGATED_META_KEY;
 pub(super) use ops_subdirectory_hints::SubdirectoryHintOperation;
+pub(super) use ops_task_notification::TaskNotificationOperation;
 pub(super) use ops_thinking_recovery::ThinkingRecoveryOperation;
 pub(super) use ops_tool_pair_compaction::ToolPairCompactionOperation;
 pub(super) use ops_toolcalling::{

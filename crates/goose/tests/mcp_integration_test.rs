@@ -1002,7 +1002,7 @@ async fn test_replayed_session(
         )),
         None,
         true,
-        GoosePlatform::GooseCli,
+        GoosePlatform::GooseDesktop,
     ));
     let client = ClientContext {
         name: GoosePlatform::GooseDesktop.to_string(),
