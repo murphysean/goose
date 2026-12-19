@@ -112,7 +112,7 @@ async fn connection_identity(lease: &ExtensionLease<HostConfig>) -> String {
         )
         .await
         .unwrap();
-    let result = call.result.await.unwrap();
+    let result = call.result.await.unwrap().into_call_tool_result();
     result.content[0].as_text().unwrap().text.clone()
 }
 

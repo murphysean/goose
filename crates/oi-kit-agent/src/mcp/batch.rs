@@ -7,7 +7,7 @@ use futures::{FutureExt, Stream, StreamExt};
 use oi_kit_provider_types::conversation::message::{Message, ProviderMetadata, ToolRequest};
 use rmcp::model::{CallToolResult, ServerNotification};
 
-use super::{ToolCallResult, ToolResult};
+use super::{ToolCallOutcome, ToolCallResult, ToolResult};
 use crate::events::AgentEvent;
 use crate::operation::Emitter;
 
@@ -24,9 +24,10 @@ impl BatchState {
     fn record(
         &mut self,
         request_id: &str,
-        result: ToolResult<CallToolResult>,
+        outcome: ToolResult<ToolCallOutcome>,
         metadata: Option<&ProviderMetadata>,
     ) {
+        let result = outcome.map(ToolCallOutcome::into_call_tool_result);
         let response = self
             .response
             .get_or_insert_with(|| Message::user().with_generated_id_if_missing());
@@ -74,8 +75,17 @@ impl ToolCallBatch {
         let mut combined = futures::stream::select_all(streams);
         while let Some((request_id, item)) = combined.next().await {
             match item {
-                ToolStreamItem::Result(Ok(result)) => {
-                    if let Some(notification) = self.result_notification.and_then(|f| f(&result)) {
+                ToolStreamItem::Result(Ok(outcome)) => {
+                    let notification = match &outcome {
+                        ToolCallOutcome::Complete(result) => {
+                            self.result_notification.and_then(|f| f(result))
+                        }
+                        ToolCallOutcome::Task(_) => {
+                            let result = outcome.clone().into_call_tool_result();
+                            self.result_notification.and_then(|f| f(&result))
+                        }
+                    };
+                    if let Some(notification) = notification {
                         emit.emit(AgentEvent::McpNotification((request_id, notification)));
                     }
                 }
@@ -122,7 +132,7 @@ impl ToolCallBatch {
 enum ToolStreamItem {
     ActionRequired(Message),
     Notification(ServerNotification),
-    Result(ToolResult<CallToolResult>),
+    Result(ToolResult<ToolCallOutcome>),
 }
 
 type ToolStream = Pin<Box<dyn Stream<Item = ToolStreamItem> + Send>>;

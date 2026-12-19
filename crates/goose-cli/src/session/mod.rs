@@ -824,6 +824,10 @@ impl CliSession {
                 history.save(editor);
                 self.handle_list_skills().await?;
             }
+            InputResult::ListTasks => {
+                history.save(editor);
+                self.handle_list_tasks();
+            }
         }
         Ok(())
     }
@@ -1318,6 +1322,56 @@ impl CliSession {
 
         println!("{table}");
         Ok(())
+    }
+
+    fn handle_list_tasks(&self) {
+        use comfy_table::{presets, Cell, ContentArrangement, Table};
+        use rmcp::model::TaskStatus;
+
+        let tasks = self.services.task_manager.list(&self.session_id);
+        if tasks.is_empty() {
+            println!(
+                "{}",
+                console::style("No background tasks tracked for this session.").yellow()
+            );
+            return;
+        }
+
+        let mut table = Table::new();
+        table.set_content_arrangement(ContentArrangement::Dynamic);
+        table.load_style(presets::ASCII_FULL);
+        table.set_header(vec![
+            "Task",
+            "Extension",
+            "Status",
+            "Running For",
+            "Last Update",
+            "Status Message",
+        ]);
+
+        for tracked in tasks {
+            let status = tracked.task.status;
+            let status_label = serde_json::to_value(status)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_string))
+                .unwrap_or_else(|| format!("{status:?}"));
+            let active = matches!(status, TaskStatus::Working | TaskStatus::InputRequired);
+            let running_for = task_running_for(
+                &tracked.task.created_at,
+                &tracked.task.last_updated_at,
+                active,
+            );
+            table.add_row(vec![
+                Cell::new(&tracked.task.task_id),
+                Cell::new(&tracked.extension),
+                Cell::new(status_label),
+                Cell::new(running_for),
+                Cell::new(&tracked.task.last_updated_at),
+                Cell::new(tracked.task.status_message.as_deref().unwrap_or("-")),
+            ]);
+        }
+
+        println!("{table}");
     }
 
     async fn handle_compact(&mut self) -> Result<()> {
@@ -2845,6 +2899,34 @@ fn headless_run_error(
 
 /// Format elapsed time duration
 /// Shows seconds if less than 60, otherwise shows minutes:seconds
+fn task_running_for(created_at: &str, last_updated_at: &str, active: bool) -> String {
+    let Ok(created) = chrono::DateTime::parse_from_rfc3339(created_at) else {
+        return "-".to_string();
+    };
+    let created = created.with_timezone(&chrono::Utc);
+    let ended = if active {
+        chrono::Utc::now()
+    } else {
+        chrono::DateTime::parse_from_rfc3339(last_updated_at)
+            .map(|time| time.with_timezone(&chrono::Utc))
+            .unwrap_or_else(|_| chrono::Utc::now())
+    };
+    let seconds = ended.signed_duration_since(created).num_seconds();
+    if seconds < 0 {
+        return "-".to_string();
+    }
+    let hours = seconds / 3600;
+    let minutes = (seconds % 3600) / 60;
+    let seconds = seconds % 60;
+    if hours > 0 {
+        format!("{hours}h {minutes}m {seconds}s")
+    } else if minutes > 0 {
+        format!("{minutes}m {seconds}s")
+    } else {
+        format!("{seconds}s")
+    }
+}
+
 fn format_elapsed_time(duration: std::time::Duration) -> String {
     let total_secs = duration.as_secs();
     if total_secs < 60 {

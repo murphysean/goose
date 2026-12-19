@@ -3,7 +3,9 @@ use std::sync::Arc;
 use std::path::PathBuf;
 
 use crate::agents::container::Container;
-pub use crate::agents::extension_runtime::{ToolCallNotificationEmitter, ToolCallResult};
+pub use crate::agents::extension_runtime::{
+    ToolCallNotificationEmitter, ToolCallOutcome, ToolCallResult,
+};
 
 #[cfg(feature = "code-mode")]
 #[async_trait::async_trait]

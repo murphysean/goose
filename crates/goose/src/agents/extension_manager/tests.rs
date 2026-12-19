@@ -582,7 +582,12 @@ async fn dispatch_subagent_meta_tool(extension: &str, tool: &str) -> Option<Meta
         .await
         .expect("tool call should dispatch");
 
-    dispatched.result.await.unwrap().meta
+    dispatched
+        .result
+        .await
+        .unwrap()
+        .into_call_tool_result()
+        .meta
 }
 
 #[tokio::test]
@@ -640,7 +645,8 @@ async fn dispatch_keeps_subagent_session_id_from_platform_extensions() {
         .unwrap()
         .result
         .await
-        .unwrap();
+        .unwrap()
+        .into_call_tool_result();
     assert_eq!(
         result.meta.unwrap().0["subagent_session_id"],
         "other-session"
@@ -1312,7 +1318,8 @@ async fn client_changes_restart_only_extensions_that_negotiate_capabilities() {
             .unwrap()
             .result
             .await
-            .unwrap();
+            .unwrap()
+            .into_call_tool_result();
         assert!(!result.is_error.unwrap_or(false));
         let hydrated = result
             .meta
@@ -1357,13 +1364,13 @@ async fn a_held_lease_survives_session_release() {
         .unwrap()
         .result
         .await
-        .unwrap();
+        .unwrap()
+        .into_call_tool_result();
     assert!(!result.is_error.unwrap_or(false));
     assert!(result
         .content
         .iter()
         .any(|content| content.as_text().is_some_and(|text| text.text == FAKE_CODE)));
-
     let current = manager.current_tools(&session.id).await.unwrap();
     assert!(!Weak::ptr_eq(
         &before,
@@ -1526,7 +1533,8 @@ async fn extension_manager_resource_tools_use_the_calling_lease() {
         .unwrap()
         .result
         .await
-        .unwrap();
+        .unwrap()
+        .into_call_tool_result();
     assert!(listed.content.iter().any(|content| content
         .as_text()
         .is_some_and(|text| text.text.contains("old resource"))));
@@ -1545,7 +1553,8 @@ async fn extension_manager_resource_tools_use_the_calling_lease() {
         .unwrap()
         .result
         .await
-        .unwrap();
+        .unwrap()
+        .into_call_tool_result();
     assert!(read.content.iter().any(|content| content
         .as_text()
         .is_some_and(|text| text.text.ends_with("\n\nold"))));
@@ -1617,7 +1626,8 @@ async fn assert_lists_both_pages(client: PagedClient) {
         .unwrap()
         .result
         .await
-        .unwrap();
+        .unwrap()
+        .into_call_tool_result();
     let text = listed.content[0].as_text().unwrap().text.clone();
     assert_eq!(
         text,

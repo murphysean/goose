@@ -26,9 +26,9 @@ use crate::agents::state_machine::{
     GooseSkillSource, GooseToolApproval, InferenceRunner, McpPromptOperation, Operation,
     PlatformExtensionOperation, ProjectOperation, RecipeOperation, RetryOperation, SkillOperation,
     SlashCommandOperation, StateMachine, StatusOperation, Step, StopHookOperation,
-    SubagentOperation, SubdirectoryHintOperation, ThinkingRecoveryOperation, ToolApprovalOperation,
-    ToolDeferral, ToolDeferralOperation, ToolPairCompactionOperation, UnavailableDecisions,
-    UnhandledToolCallsOperation, NO_SKILLS_HELP,
+    SubagentOperation, SubdirectoryHintOperation, TaskNotificationOperation,
+    ThinkingRecoveryOperation, ToolApprovalOperation, ToolDeferral, ToolDeferralOperation,
+    ToolPairCompactionOperation, UnavailableDecisions, UnhandledToolCallsOperation, NO_SKILLS_HELP,
 };
 use crate::agents::subagent_handler::ForegroundSubagentRunner;
 use crate::agents::tool_execution::DECLINED_RESPONSE;
@@ -217,6 +217,9 @@ pub(crate) fn build_state_machine(
                     .unwrap_or(NonZeroUsize::new(5).unwrap()),
             ),
         ),
+        Arc::new(TaskNotificationOperation::new(Arc::clone(
+            &services.task_manager,
+        ))),
         Arc::new(SteerOperation::new(steer_queue)),
         Arc::new(ToolPairCompactionOperation::new(
             provider.clone(),

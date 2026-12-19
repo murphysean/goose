@@ -27,6 +27,7 @@ use goose::session::SessionType;
 use goose_test_support::mcp::{ContextReport, APP_CARD_HTML, APP_CARD_RESOURCE_URI};
 use goose_test_support::{McpFixture, FAKE_CODE};
 use oi_kit_agent::mcp::client::GooseMcpClientCapabilities;
+use oi_kit_agent::mcp::ToolCallOutcome;
 
 use test_case::test_case;
 
@@ -195,6 +196,7 @@ async fn call(
         .await?
         .result
         .await
+        .map(ToolCallOutcome::into_call_tool_result)
 }
 
 fn text_of(result: &CallToolResult) -> String {
@@ -610,7 +612,10 @@ async fn extension_protocol_traffic_through_a_lease() {
         )
         .await
         .unwrap();
-    assert_eq!(text_of(&notify.result.await.unwrap()), "notified");
+    assert_eq!(
+        text_of(&notify.result.await.unwrap().into_call_tool_result()),
+        "notified"
+    );
     let mut notifications = notify.notification_stream.unwrap();
     let progress = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
@@ -709,7 +714,10 @@ async fn extension_protocol_traffic_through_a_lease() {
             )
             .await
             .unwrap();
-            result.await.unwrap()
+            result
+                .await
+                .unwrap()
+                .map(ToolCallOutcome::into_call_tool_result)
         }
     };
 
@@ -751,7 +759,10 @@ async fn extension_protocol_traffic_through_a_lease() {
     )
     .await
     .unwrap();
-    assert_eq!(text_of(&first_result.await.unwrap().unwrap()), "Linus");
+    assert_eq!(
+        text_of(&first_result.await.unwrap().unwrap().into_call_tool_result()),
+        "Linus"
+    );
 }
 
 #[tokio::test]
@@ -813,7 +824,10 @@ async fn overlapping_elicitations_keep_configured_requesters_and_answers() {
         )
         .await
         .unwrap();
-        assert_eq!(text_of(&result.await.unwrap().unwrap()), answer);
+        assert_eq!(
+            text_of(&result.await.unwrap().unwrap().into_call_tool_result()),
+            answer
+        );
     }
 }
 
@@ -1003,7 +1017,7 @@ async fn test_replayed_session(
                 .await;
 
             let tool_result = result?;
-            results.push(tool_result.result.await?);
+            results.push(tool_result.result.await?.into_call_tool_result());
         }
 
         let mut results_path = replay_file_path.clone();

@@ -13,7 +13,7 @@ use rmcp::model::{
 
 use crate::agents::extension::{ExtensionConfig, ExtensionInfo};
 use crate::agents::extension_manager::McpLease;
-use crate::agents::extension_runtime::{ExtensionSource, ToolCallBatch};
+use crate::agents::extension_runtime::{ExtensionSource, ToolCallBatch, ToolCallOutcome};
 use crate::agents::reply_parts::is_tool_visible_to_model;
 use crate::agents::state_machine::{
     applied, messages_since_kickoff, not_applicable, Emitter, GooseEffect, Operation,
@@ -123,8 +123,11 @@ pub(super) fn tool_span(tool_name: &str, tool_call_id: &str, session_id: &str) -
 
 fn with_telemetry(result: ToolCallResult, span: tracing::Span) -> ToolCallResult {
     let future = async move {
-        let result =
-            crate::agents::large_response_handler::process_tool_response(result.result.await);
+        let outcome = result
+            .result
+            .await
+            .map(ToolCallOutcome::into_call_tool_result);
+        let result = crate::agents::large_response_handler::process_tool_response(outcome);
         crate::agents::gen_ai_telemetry::record_tool_result(&tracing::Span::current(), &result);
         match &result {
             Ok(result) if result.is_error == Some(true) => {
@@ -135,13 +138,69 @@ fn with_telemetry(result: ToolCallResult, span: tracing::Span) -> ToolCallResult
             }
             _ => {}
         }
-        result
+        result.map(ToolCallOutcome::Complete)
     }
     .instrument(span);
     ToolCallResult {
         notification_stream: result.notification_stream,
         action_required_stream: result.action_required_stream,
         result: Box::new(future.boxed()),
+    }
+}
+
+fn task_owner(request: &ToolRequest) -> String {
+    request
+        .tool_meta
+        .as_ref()
+        .and_then(|meta| meta.get("goose_extension"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            request
+                .tool_call
+                .as_ref()
+                .ok()
+                .and_then(|call| call.name.split_once("__"))
+                .map(|(owner, _)| owner.to_string())
+        })
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+pub(super) fn intercept_task_outcome(
+    services: &Arc<StateMachineServices>,
+    session_id: &str,
+    request: &ToolRequest,
+    result: ToolCallResult,
+) -> ToolCallResult {
+    let services = Arc::clone(services);
+    let session_id = session_id.to_string();
+    let extension = task_owner(request);
+    let request_id = request.id.clone();
+    let inner = result.result;
+    ToolCallResult {
+        result: Box::new(
+            async move {
+                let outcome = inner.await?;
+                match outcome {
+                    ToolCallOutcome::Complete(result) => Ok(ToolCallOutcome::Complete(result)),
+                    ToolCallOutcome::Task(created) => {
+                        services.task_manager.register(
+                            &session_id,
+                            &extension,
+                            Some(&request_id),
+                            created.task.clone(),
+                        );
+                        let result = crate::agents::task_manager::task_call_tool_result(
+                            &extension, &created,
+                        );
+                        Ok(ToolCallOutcome::Complete(result))
+                    }
+                }
+            }
+            .boxed(),
+        ),
+        notification_stream: result.notification_stream,
+        action_required_stream: result.action_required_stream,
     }
 }
 
@@ -244,6 +303,7 @@ impl ExtensionSource<Session, ExtensionConfig> for GooseExtensions {
         request: &ToolRequest,
         result: ToolCallResult,
     ) -> ToolCallResult {
+        let result = intercept_task_outcome(&self.services, &session.id, request, result);
         traced(session, request, result)
     }
 
@@ -603,12 +663,14 @@ pub(super) fn extension_prompt_parts(
 
 pub(super) struct ToolExecution {
     batch: ToolCallBatch,
+    services: Arc<StateMachineServices>,
 }
 
 impl ToolExecution {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(services: Arc<StateMachineServices>) -> Self {
         Self {
             batch: ToolCallBatch::new().with_result_notification(platform_notification),
+            services,
         }
     }
 
@@ -633,6 +695,7 @@ impl ToolExecution {
         let calls = calls
             .into_iter()
             .map(|(request, result)| {
+                let result = intercept_task_outcome(&self.services, &session.id, &request, result);
                 let result = traced(session, &request, result);
                 (request, result)
             })

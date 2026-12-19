@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use rmcp::model::{CallToolResult, JsonObject};
+use rmcp::model::{CallToolResult, JsonObject, ServerNotification};
 use rmcp::transport::auth::CredentialStore;
 use rmcp::transport::AuthorizationManager;
 
@@ -102,6 +102,10 @@ pub trait ExtensionHost<C: ExtensionSpec>: Send + Sync {
 
     /// Remove result metadata that only the host may attach.
     fn sanitize_result(&self, _result: &mut CallToolResult) {}
+
+    /// Receives notifications from a persistent subscription to the extension,
+    /// including notifications that arrive while no tool call is running.
+    async fn on_notification(&self, _extension_key: &str, _notification: ServerNotification) {}
 }
 
 #[async_trait::async_trait]

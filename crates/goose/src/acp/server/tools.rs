@@ -135,7 +135,8 @@ impl AcpConnection {
         let result = tool_result
             .result
             .await
-            .map_err(|e| agent_client_protocol::Error::internal_error().data(e.to_string()))?;
+            .map_err(|e| agent_client_protocol::Error::internal_error().data(e.to_string()))?
+            .into_call_tool_result();
 
         let content = result
             .content

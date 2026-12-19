@@ -25,6 +25,7 @@ mod state_machine_builder;
 pub mod subagent_execution_tool;
 pub(crate) mod subagent_handler;
 pub(crate) mod subagent_task_config;
+mod task_manager;
 mod tool_confirmation_coordinator;
 pub mod tool_execution;
 pub mod tool_snapshot;
@@ -49,6 +50,7 @@ pub use services::{GoosePlatform, StateMachineServices, StateMachineServicesConf
 pub use session_runtime::{Attachment, SessionRuntime};
 pub use subagent_handler::SUBAGENT_TOOL_REQUEST_TYPE;
 pub use subagent_task_config::TaskConfig;
+pub use task_manager::{TaskEvent, TaskManager, TrackedTask};
 pub use tool_execution::ToolCallContext;
 pub use types::{RetryConfig, SessionConfig, SuccessCheck};
 

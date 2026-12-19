@@ -32,6 +32,7 @@ pub enum InputResult {
     Edit(Option<String>),
     ListSkills,
     LoadSkills(Vec<String>),
+    ListTasks,
 }
 
 #[derive(Debug)]
@@ -238,6 +239,7 @@ fn handle_slash_command(input: &str) -> Option<InputResult> {
     const CMD_EDIT: &str = "/edit";
     const CMD_EDIT_WITH_SPACE: &str = "/edit ";
     const CMD_SKILLS: &str = "/skills";
+    const CMD_TASKS: &str = "/tasks";
 
     match input {
         "/exit" | "/quit" => Some(InputResult::Exit),
@@ -345,6 +347,7 @@ fn handle_slash_command(input: &str) -> Option<InputResult> {
                 Some(InputResult::LoadSkills(names))
             }
         }
+        s if s == CMD_TASKS => Some(InputResult::ListTasks),
         s if s == CMD_SUMMARIZE_DEPRECATED => {
             println!("{}", console::style("⚠️  Note: /summarize has been renamed to /compact and will be removed in a future release.").yellow());
             Some(InputResult::Compact)
@@ -444,7 +447,8 @@ fn help_text() -> String {
 /model --provider <name> [model] - Switch to a different provider (optionally specifying a model)
 /compact - Compact the current conversation to reduce context length while preserving key information.
 {additional_builtin_help}/status - Show session status: session ID, model, provider, mode, and token usage.
-/edit [text] - Open your prompt editor to compose a message. Optionally pre-fill with text.
+/skills - List available skills or enable skills by name (usage: /skills [<name>...])
+/tasks - List background tasks tracked for this session
                Uses $GOOSE_PROMPT_EDITOR, $VISUAL, or $EDITOR (in that order).
 /skills - List available skills or enable skills by name (usage: /skills [<name>...])
 /? or /help - Display this help message
@@ -912,5 +916,18 @@ mod tests {
             handle_slash_command("/skills   "),
             Some(InputResult::ListSkills)
         ));
+    }
+
+    #[test]
+    fn tasks_slash_command() {
+        assert!(matches!(
+            handle_slash_command("/tasks"),
+            Some(InputResult::ListTasks)
+        ));
+        assert!(matches!(
+            handle_slash_command("  /tasks  "),
+            Some(InputResult::ListTasks)
+        ));
+        assert!(handle_slash_command("/tasks extra").is_none());
     }
 }

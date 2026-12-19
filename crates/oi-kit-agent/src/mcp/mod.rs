@@ -26,7 +26,7 @@ use crate::extension::{name_to_key, ExtensionError, ExtensionResult};
 use crate::mcp::client::{ConnectContext, GooseMcpClientCapabilities, McpClientTrait};
 pub use container::Container;
 use oi_kit_provider_types::conversation::message::Message;
-use rmcp::model::{CallToolResult, MetaObject, ServerConfig, Tool};
+use rmcp::model::{CallToolResult, MetaObject, ServerConfig, ServerNotification, Tool};
 use serde_json::Value;
 
 mod batch;
@@ -45,7 +45,7 @@ pub mod tool_schema_normalize;
 pub mod tool_unicode_tags;
 
 pub use batch::{ResultNotification, ToolCallBatch};
-pub use call::{ToolCallNotificationEmitter, ToolCallResult, ToolResult};
+pub use call::{ToolCallNotificationEmitter, ToolCallOutcome, ToolCallResult, ToolResult};
 pub use host::{
     ExtensionAuth, ExtensionHost, ExtensionSpec, StaticOAuthClientConfig, TraceContextInjector,
 };
@@ -667,6 +667,18 @@ impl<C: ExtensionSpec> ExtensionManager<C> {
         Duration::from_secs(timeout.unwrap_or_else(|| self.host.default_timeout()))
     }
 
+    fn forward_notifications(
+        host: Arc<dyn ExtensionHost<C>>,
+        extension_key: String,
+        mut receiver: tokio::sync::mpsc::Receiver<ServerNotification>,
+    ) {
+        tokio::spawn(async move {
+            while let Some(notification) = receiver.recv().await {
+                host.on_notification(&extension_key, notification).await;
+            }
+        });
+    }
+
     async fn start(
         self: &Arc<Self>,
         config: &C,
@@ -770,6 +782,11 @@ impl<C: ExtensionSpec> ExtensionManager<C> {
         };
 
         let server_info = mcp_client.get_info().cloned();
+        Self::forward_notifications(
+            self.host.clone(),
+            config.key(),
+            mcp_client.subscribe().await,
+        );
         Ok(Extension {
             key: config.key(),
             config: config.clone(),
@@ -879,6 +896,7 @@ impl<C: ExtensionSpec> ExtensionManager<C> {
         client: Arc<dyn McpClientTrait>,
         info: Option<ServerConfig>,
     ) {
+        Self::forward_notifications(self.host.clone(), config.key(), client.subscribe().await);
         let mut slot = self.new_slot(scope_id, &config, None, None, self.client(scope_id));
         slot.placement = None;
         slot.runtime = OnceCell::new_with(Some(Runtime::Running(Arc::new(Extension {

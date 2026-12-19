@@ -1538,7 +1538,8 @@ async fn handle_mcp_probe(extension_command: String, script_path: Option<String>
                     )
                     .await?
                     .result
-                    .await?;
+                    .await?
+                    .into_call_tool_result();
                 serde_json::json!({ "action": "callTool", "name": name, "result": result })
             }
         };

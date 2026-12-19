@@ -1,10 +1,20 @@
 use crate::action_required_manager::{ActionRequiredManager, ElicitationOutcome};
-use crate::mcp::{ToolCallNotificationEmitter, TraceContextInjector};
+use crate::mcp::{ToolCallNotificationEmitter, ToolCallOutcome, TraceContextInjector};
 
 pub const SESSION_ID_HEADER: &str = "agent-session-id";
 pub const TOOL_CALL_REQUEST_ID_HEADER: &str = "agent-tool-call-request-id";
 pub const WORKING_DIR_HEADER: &str = "agent-working-dir";
 
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, CancelledNotificationParam,
+    ClientCapabilities, ClientConfig, ClientRequest, ClientResult, GetExtensions, GetMeta,
+    GetPromptRequestParams, GetPromptResult, Implementation, InitializeRequestParams,
+    InitializeResult, InputRequest, InputRequests, InputRequiredResult, InputResponses,
+    ListPromptsResult, ListResourcesResult, ListToolsResult, Notification, NumberOrString,
+    PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ReadResourceResult,
+    Request, RequestId, RequestMetaObject, RequestOptionalParam, ServerNotification, ServerRequest,
+    ServerResult, TaskStatusNotification, TaskStatusNotificationParams, DEFAULT_MRTR_MAX_ROUNDS,
+};
 #[expect(deprecated)]
 use rmcp::model::{
     ElicitRequestParams, ElicitResult, ListRootsResult, LoggingMessageNotification, Root,
@@ -14,17 +24,9 @@ use rmcp::model::{
     FormElicitationCapability, JsonObject, MetaObject,
 };
 use rmcp::{
-    model::{
-        CallToolRequestParams, CallToolResult, CancelledNotificationParam, ClientCapabilities,
-        ClientConfig, ClientRequest, GetPromptRequestParams, GetPromptResult, Implementation,
-        InitializeRequestParams, InitializeResult, ListPromptsResult, ListResourcesResult,
-        ListToolsResult, Notification, PaginatedRequestParams, ProtocolVersion,
-        ReadResourceRequestParams, ReadResourceResult, Request, RequestId, RequestOptionalParam,
-        ServerNotification, ServerResult,
-    },
     service::{
         ClientInitializeError, ClientLifecycleMode, ClientServiceExt, PeerRequestOptions,
-        RequestContext, RequestHandle, RunningService, ServiceRole,
+        RequestContext, RequestHandle, RunningService, Service, ServiceRole,
     },
     transport::IntoTransport,
     ClientHandler, ErrorData, Peer, RoleClient, ServiceError,
@@ -126,6 +128,18 @@ pub trait McpClientTrait: Send + Sync {
         arguments: Option<JsonObject>,
         cancel_token: CancellationToken,
     ) -> Result<CallToolResult, Error>;
+
+    async fn call_tool_outcome(
+        &self,
+        ctx: &McpCallContext,
+        name: &str,
+        arguments: Option<JsonObject>,
+        cancel_token: CancellationToken,
+    ) -> Result<ToolCallOutcome, Error> {
+        self.call_tool(ctx, name, arguments, cancel_token)
+            .await
+            .map(ToolCallOutcome::Complete)
+    }
 
     fn get_info(&self) -> Option<&InitializeResult>;
 
@@ -407,6 +421,19 @@ impl ClientHandler for GooseClient {
         );
     }
 
+    async fn on_task_status(
+        &self,
+        params: TaskStatusNotificationParams,
+        context: rmcp::service::NotificationContext<rmcp::RoleClient>,
+    ) {
+        let mut notification = TaskStatusNotification::new(params);
+        notification.extensions = context.extensions;
+        fan_out_notification(
+            &mut *self.notification_handlers.lock().await,
+            ServerNotification::TaskStatusNotification(notification),
+        );
+    }
+
     async fn create_elicitation(
         &self,
         request: ElicitRequestParams,
@@ -483,6 +510,7 @@ impl ClientHandler for GooseClient {
                 .enable_elicitation_with(
                     ElicitationCapability::new().with_form(FormElicitationCapability::new()),
                 )
+                .enable_tasks()
                 .build(),
             self.resolved_client_info(),
         )
@@ -695,6 +723,122 @@ async fn send_cancel_message(
     .await
 }
 
+async fn call_tool_with_mrtr_and_tasks(
+    client: &Arc<RunningService<RoleClient, GooseClient>>,
+    mut params: CallToolRequestParams,
+) -> Result<ToolCallOutcome, ServiceError> {
+    let mut state_only_rounds = 0usize;
+    for _round in 0..DEFAULT_MRTR_MAX_ROUNDS {
+        match client.call_tool_once(params.clone()).await? {
+            CallToolResponse::Complete(result) => return Ok(ToolCallOutcome::Complete(result)),
+            CallToolResponse::Task(created) => return Ok(ToolCallOutcome::Task(created)),
+            CallToolResponse::InputRequired(result) => {
+                let (input_responses, request_state) =
+                    prepare_input_required_retry(client, result, &mut state_only_rounds).await?;
+                params.input_responses = input_responses;
+                params.request_state = request_state;
+            }
+            _ => return Err(ServiceError::UnexpectedResponse),
+        }
+    }
+    Err(ServiceError::InputRequiredRoundsExceeded {
+        max_rounds: DEFAULT_MRTR_MAX_ROUNDS,
+    })
+}
+
+async fn prepare_input_required_retry(
+    client: &Arc<RunningService<RoleClient, GooseClient>>,
+    result: InputRequiredResult,
+    state_only_rounds: &mut usize,
+) -> Result<(Option<InputResponses>, Option<String>), ServiceError> {
+    let had_input_requests = result
+        .input_requests
+        .as_ref()
+        .is_some_and(|requests| !requests.is_empty());
+    if !had_input_requests && result.request_state.is_none() {
+        return Err(ServiceError::UnexpectedResponse);
+    }
+
+    let responses =
+        fulfill_input_requests(client, result.input_requests.unwrap_or_default()).await?;
+    if had_input_requests {
+        *state_only_rounds = 0;
+    } else {
+        let millis = (50u64.saturating_mul(1u64 << (*state_only_rounds).min(3))).min(250);
+        tokio::time::sleep(Duration::from_millis(millis)).await;
+        *state_only_rounds += 1;
+    }
+
+    Ok((
+        (!responses.is_empty()).then_some(responses),
+        result.request_state,
+    ))
+}
+
+async fn fulfill_input_requests(
+    client: &Arc<RunningService<RoleClient, GooseClient>>,
+    requests: InputRequests,
+) -> Result<InputResponses, ServiceError> {
+    let mut responses = InputResponses::new();
+    for (key, request) in requests {
+        let response = fulfill_input_request(client, &key, request).await?;
+        responses.insert(key, response);
+    }
+    Ok(responses)
+}
+
+async fn fulfill_input_request(
+    client: &Arc<RunningService<RoleClient, GooseClient>>,
+    key: &str,
+    request: InputRequest,
+) -> Result<Value, ServiceError> {
+    let mut request = match request {
+        InputRequest::CreateMessage(request) => ServerRequest::CreateMessageRequest(request),
+        InputRequest::Elicitation(request) => ServerRequest::ElicitRequest(request),
+        InputRequest::ListRoots(request) => ServerRequest::ListRootsRequest(request),
+        _ => return Err(ServiceError::UnexpectedResponse),
+    };
+    let context = input_request_context(client, key, &mut request);
+    let result = client
+        .service()
+        .handle_request(request, context)
+        .await
+        .map_err(ServiceError::McpError)?;
+    let result = match result {
+        ClientResult::CreateMessageResult(result) => serde_json::to_value(result),
+        ClientResult::ElicitResult(result) => serde_json::to_value(result),
+        ClientResult::ListRootsResult(result) => serde_json::to_value(result),
+        _ => return Err(ServiceError::UnexpectedResponse),
+    };
+    result.map_err(|error| {
+        ServiceError::McpError(ErrorData::internal_error(
+            format!("failed to serialize MRTR input response: {error}"),
+            None,
+        ))
+    })
+}
+
+fn input_request_context<T>(
+    client: &RunningService<RoleClient, GooseClient>,
+    key: &str,
+    request: &mut T,
+) -> RequestContext<RoleClient>
+where
+    T: GetMeta<Metadata = RequestMetaObject> + GetExtensions,
+{
+    let mut meta = Default::default();
+    let mut extensions = Default::default();
+    std::mem::swap(&mut meta, request.get_meta_mut());
+    std::mem::swap(&mut extensions, request.extensions_mut());
+    let mut context = RequestContext::new(
+        NumberOrString::String(Arc::from(key)),
+        client.peer().clone(),
+    );
+    context.meta = meta;
+    context.extensions = extensions;
+    context
+}
+
 #[async_trait::async_trait]
 impl McpClientTrait for McpClient {
     #[cfg(feature = "mcp-connection-test")]
@@ -803,6 +947,22 @@ impl McpClientTrait for McpClient {
         arguments: Option<JsonObject>,
         cancel_token: CancellationToken,
     ) -> Result<CallToolResult, Error> {
+        match self
+            .call_tool_outcome(ctx, name, arguments, cancel_token)
+            .await?
+        {
+            ToolCallOutcome::Complete(result) => Ok(result),
+            ToolCallOutcome::Task(_) => Err(ServiceError::UnexpectedResponse),
+        }
+    }
+
+    async fn call_tool_outcome(
+        &self,
+        ctx: &McpCallContext,
+        name: &str,
+        arguments: Option<JsonObject>,
+        cancel_token: CancellationToken,
+    ) -> Result<ToolCallOutcome, Error> {
         let mut params = CallToolRequestParams::new(name.to_string());
         if let Some(args) = arguments {
             params = params.with_arguments(args);
@@ -840,7 +1000,7 @@ impl McpClientTrait for McpClient {
                         .register_active_tool_call(&ctx.session_id, tool_call_request_id)
                 });
             return tokio::select! {
-                result = client.call_tool(params) => result,
+                result = call_tool_with_mrtr_and_tasks(&client, params) => result,
                 _ = tokio::time::sleep(self.timeout) => {
                     Err(ServiceError::Timeout { timeout: self.timeout })
                 }
@@ -863,7 +1023,8 @@ impl McpClientTrait for McpClient {
             .await;
 
         match result? {
-            ServerResult::CallToolResult(result) => Ok(result),
+            ServerResult::CallToolResult(result) => Ok(ToolCallOutcome::Complete(result)),
+            ServerResult::CreateTaskResult(result) => Ok(ToolCallOutcome::Task(result)),
             _ => Err(ServiceError::UnexpectedResponse),
         }
     }

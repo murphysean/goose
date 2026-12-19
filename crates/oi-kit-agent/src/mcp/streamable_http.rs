@@ -23,6 +23,7 @@ use super::{ExtensionAuth, StaticOAuthClientConfig};
 use crate::extension::{ExtensionError, ExtensionResult};
 use crate::mcp::client::McpCallContext as ToolCallContext;
 use crate::mcp::client::{ConnectContext, McpClient, McpClientTrait};
+use crate::mcp::ToolCallOutcome;
 
 /// Retry with OAuth for typed auth challenges and wrapped bare HTTP 401 responses.
 fn is_oauth_auth_failure(err: &ClientInitializeError) -> bool {
@@ -461,6 +462,29 @@ impl McpClientTrait for OAuthStepUpClient {
             let arguments = arguments.clone();
             let cancel_token = cancel_token.clone();
             Box::pin(async move { client.call_tool(&ctx, &name, arguments, cancel_token).await })
+        })
+        .await
+    }
+
+    async fn call_tool_outcome(
+        &self,
+        ctx: &ToolCallContext,
+        name: &str,
+        arguments: Option<rmcp::model::JsonObject>,
+        cancel_token: CancellationToken,
+    ) -> Result<ToolCallOutcome, crate::mcp::client::Error> {
+        let ctx = ctx.clone();
+        let name = name.to_string();
+        self.with_step_up_retry(move |client| {
+            let ctx = ctx.clone();
+            let name = name.clone();
+            let arguments = arguments.clone();
+            let cancel_token = cancel_token.clone();
+            Box::pin(async move {
+                client
+                    .call_tool_outcome(&ctx, &name, arguments, cancel_token)
+                    .await
+            })
         })
         .await
     }

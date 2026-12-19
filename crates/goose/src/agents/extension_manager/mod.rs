@@ -2,11 +2,11 @@
 
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use anyhow::Result;
-use rmcp::model::{CallToolResult, MetaObject, Tool};
+use rmcp::model::{CallToolResult, MetaObject, ServerNotification, Tool};
 use rmcp::transport::auth::CredentialStore;
 use rmcp::transport::AuthorizationManager;
 
@@ -18,7 +18,8 @@ use crate::agents::extension_runtime::{
     self, ExtensionAuth, ExtensionHost, ExtensionSpec, StaticOAuthClientConfig,
     TraceContextInjector,
 };
-use crate::agents::services::GoosePlatform;
+use crate::agents::services::{GoosePlatform, StateMachineServices};
+use crate::agents::task_manager::TaskManager;
 use crate::config::search_path::SearchPaths;
 use crate::config::Config;
 use crate::oauth::GooseCredentialStore;
@@ -132,7 +133,23 @@ impl ExtensionSpec for ExtensionConfig {
     }
 }
 
-struct GooseExtensionHost;
+struct GooseExtensionHost {
+    task_manager: Arc<TaskManager>,
+    services: OnceLock<Weak<StateMachineServices>>,
+}
+
+impl GooseExtensionHost {
+    fn new(task_manager: Arc<TaskManager>) -> Self {
+        Self {
+            task_manager,
+            services: OnceLock::new(),
+        }
+    }
+
+    fn set_services(&self, services: Weak<StateMachineServices>) {
+        let _ = self.services.set(services);
+    }
+}
 
 #[async_trait::async_trait]
 impl ExtensionHost<ExtensionConfig> for GooseExtensionHost {
@@ -209,6 +226,21 @@ impl ExtensionHost<ExtensionConfig> for GooseExtensionHost {
         ExtensionMutation::take(result);
         remove_subagent_session_meta(result);
     }
+
+    async fn on_notification(&self, extension_key: &str, notification: ServerNotification) {
+        let ServerNotification::TaskStatusNotification(notification) = notification else {
+            return;
+        };
+        let task = notification.params.task;
+        match self.services.get().and_then(Weak::upgrade) {
+            Some(services) => {
+                services.handle_task_status_notification(extension_key, task);
+            }
+            None => {
+                let _ = self.task_manager.record_notification(extension_key, task);
+            }
+        }
+    }
 }
 
 struct GooseAuth;
@@ -251,18 +283,30 @@ impl ExtensionAuth for GooseAuth {
 pub struct ExtensionManager {
     runtime: Arc<extension_runtime::ExtensionManager<ExtensionConfig>>,
     session_manager: Arc<SessionManager>,
+    host: Arc<GooseExtensionHost>,
 }
 
 impl ExtensionManager {
-    pub fn new(session_manager: Arc<SessionManager>, default_client: ClientContext) -> Self {
+    pub fn new(
+        session_manager: Arc<SessionManager>,
+        default_client: ClientContext,
+        task_manager: Arc<TaskManager>,
+    ) -> Self {
+        let host = Arc::new(GooseExtensionHost::new(task_manager));
+        let runtime = Arc::new(extension_runtime::ExtensionManager::new(
+            host.clone(),
+            session_manager.action_required(),
+            default_client,
+        ));
         Self {
-            runtime: Arc::new(extension_runtime::ExtensionManager::new(
-                Arc::new(GooseExtensionHost),
-                session_manager.action_required(),
-                default_client,
-            )),
+            runtime,
             session_manager,
+            host,
         }
+    }
+
+    pub(crate) fn set_services(&self, services: Weak<StateMachineServices>) {
+        self.host.set_services(services);
     }
 
     /// The latest client to attach to a session is the one its extensions start for from

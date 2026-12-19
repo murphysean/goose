@@ -1,5 +1,6 @@
 use crate::agents::tool_execution::ToolCallContext;
 use oi_kit_agent::mcp::client::Error;
+use oi_kit_agent::mcp::ToolCallOutcome;
 use rmcp::model::*;
 use std::path::Path;
 use tokio_util::sync::CancellationToken;
@@ -15,6 +16,18 @@ pub trait PlatformExtension: Send + Sync {
         arguments: Option<JsonObject>,
         cancel_token: CancellationToken,
     ) -> Result<CallToolResult, Error>;
+
+    async fn call_tool_outcome(
+        &self,
+        ctx: &ToolCallContext,
+        name: &str,
+        arguments: Option<JsonObject>,
+        cancel_token: CancellationToken,
+    ) -> Result<ToolCallOutcome, Error> {
+        self.call_tool(ctx, name, arguments, cancel_token)
+            .await
+            .map(ToolCallOutcome::Complete)
+    }
 
     fn get_info(&self) -> Option<&InitializeResult>;
 

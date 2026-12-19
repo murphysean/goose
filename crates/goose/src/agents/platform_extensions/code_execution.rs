@@ -5,7 +5,7 @@ use crate::agents::extension_manager::{
 };
 use crate::agents::platform_extensions::PlatformExtension;
 use crate::agents::reply_parts::is_tool_visible_to_model;
-use crate::agents::tool_execution::ToolCallContext;
+use crate::agents::tool_execution::{ToolCallContext, ToolCallOutcome};
 use anyhow::Result;
 use async_trait::async_trait;
 use oi_kit_agent::mcp::client::Error;
@@ -176,10 +176,16 @@ fn dispatch_tool(
                     .await;
                 match dispatch_result {
                     Ok(dispatch_result) => match dispatch_result.result.await {
-                        Ok(result) if result.is_error == Some(true) => {
+                        Ok(ToolCallOutcome::Complete(result)) if result.is_error == Some(true) => {
                             Err(callback_result_to_value(&result).to_string())
                         }
-                        Ok(result) => Ok(callback_result_to_value(&result)),
+                        Ok(ToolCallOutcome::Complete(result)) => {
+                            Ok(callback_result_to_value(&result))
+                        }
+                        Ok(ToolCallOutcome::Task(created)) => {
+                            let result = ToolCallOutcome::Task(created).into_call_tool_result();
+                            Ok(callback_result_to_value(&result))
+                        }
                         Err(e) => Err(format!("Tool error: {}", e.message)),
                     },
                     Err(e) => Err(format!("Dispatch error: {e}")),

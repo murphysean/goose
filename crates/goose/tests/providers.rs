@@ -340,7 +340,8 @@ impl ProviderFixture {
             .unwrap()
             .result
             .await
-            .unwrap();
+            .unwrap()
+            .into_call_tool_result();
         let tool_response = Message::user().with_tool_response(&tool_req.id, Ok(result));
 
         let (response2, _) = goose::session_context::with_session_id(

@@ -19,7 +19,9 @@ use crate::agents::platform_extensions::developer::approved_write::{
 use crate::agents::platform_extensions::PlatformExtension;
 #[cfg(test)]
 use crate::agents::platform_extensions::PLATFORM_EXTENSIONS;
-use crate::agents::tool_execution::{ToolCallContext, ToolCallNotificationEmitter, ToolCallResult};
+use crate::agents::tool_execution::{
+    ToolCallContext, ToolCallNotificationEmitter, ToolCallOutcome, ToolCallResult,
+};
 use crate::agents::StateMachineServices;
 use crate::config::extensions::name_to_key;
 use crate::config::permission::{DeferredUserAllow, PermissionManager};
@@ -266,7 +268,7 @@ impl ToolSnapshot {
                                 .commit_user_allow("write", allow);
                         }
                     }
-                    Ok(result)
+                    Ok(ToolCallOutcome::Complete(result))
                 }
                 .boxed(),
             ),
@@ -675,7 +677,7 @@ impl PlatformTools {
             result: Box::new(
                 async move {
                     client
-                        .call_tool(
+                        .call_tool_outcome(
                             &context,
                             &server_name,
                             tool_call.arguments,

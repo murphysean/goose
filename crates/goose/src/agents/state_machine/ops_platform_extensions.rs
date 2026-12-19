@@ -27,10 +27,11 @@ impl PlatformExtensionOperation {
         services: Arc<StateMachineServices>,
         tools: Arc<Mutex<Option<Arc<ToolSnapshot>>>>,
     ) -> Self {
+        let execution = ToolExecution::new(Arc::clone(&services));
         Self {
             services,
             tools,
-            execution: ToolExecution::new(),
+            execution,
         }
     }
 }

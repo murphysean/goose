@@ -25,7 +25,8 @@ use super::{
     get_tool_meta_value, get_tool_owner, get_tool_resource_uri, insert_trusted_tool_update_meta,
     recover_mangled_tool_name, remove_untrusted_mcp_app_meta, ActionRequiredStream, Extension,
     ExtensionHost, ExtensionLoadResult, ExtensionSlot, ExtensionSpec, GooseMcpAppToolAttachment,
-    ToolCallNotificationEmitter, ToolCallResult, TOOL_CALL_NOTIFICATION_CHANNEL_CAPACITY,
+    ToolCallNotificationEmitter, ToolCallOutcome, ToolCallResult,
+    TOOL_CALL_NOTIFICATION_CHANNEL_CAPACITY,
 };
 use crate::action_required_manager::ActionRequiredManager;
 use crate::extension::{name_to_key, ExtensionError, ExtensionInfo};
@@ -599,8 +600,8 @@ impl<C: ExtensionSpec> ExtensionLease<C> {
         let session_id = self.scope_id.clone();
         let host = Arc::clone(&self.host);
         let result = async move {
-            let mut result = client
-                .call_tool(
+            let outcome = client
+                .call_tool_outcome(
                     &call_context,
                     &server_name,
                     arguments,
@@ -611,14 +612,19 @@ impl<C: ExtensionSpec> ExtensionLease<C> {
                     ServiceError::McpError(error_data) => error_data,
                     _ => ErrorData::new(ErrorCode::INTERNAL_ERROR, e.to_string(), None),
                 })?;
-            remove_untrusted_mcp_app_meta(&mut result);
-            host.sanitize_result(&mut result);
-            if let Some(mcp_app_call) = mcp_app_call {
-                mcp_app_call
-                    .attach_resource(&*client, &session_id, &mut result, cancellation_token)
-                    .await;
+            match outcome {
+                ToolCallOutcome::Complete(mut result) => {
+                    remove_untrusted_mcp_app_meta(&mut result);
+                    host.sanitize_result(&mut result);
+                    if let Some(mcp_app_call) = mcp_app_call {
+                        mcp_app_call
+                            .attach_resource(&*client, &session_id, &mut result, cancellation_token)
+                            .await;
+                    }
+                    Ok(ToolCallOutcome::Complete(result))
+                }
+                ToolCallOutcome::Task(task) => Ok(ToolCallOutcome::Task(task)),
             }
-            Ok(result)
         };
 
         ToolCallResult {

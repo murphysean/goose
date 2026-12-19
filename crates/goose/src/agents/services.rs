@@ -30,7 +30,8 @@ use crate::agents::state_machine_builder::{
     build_agent_state_machine, build_state_machine, StateMachineConfig,
 };
 use crate::agents::subagent_handler::ForegroundSubagentRunner;
-use crate::agents::tool_execution::ToolCallResult;
+use crate::agents::task_manager::TaskManager;
+use crate::agents::tool_execution::{ToolCallOutcome, ToolCallResult};
 use crate::agents::tool_snapshot::ToolSnapshot;
 use crate::agents::types::{
     SessionConfig, DEFAULT_ON_FAILURE_TIMEOUT_SECONDS, DEFAULT_RETRY_TIMEOUT_SECONDS,
@@ -54,7 +55,7 @@ use oi_kit_providers::api_client::{ApiClient, AuthMethod};
 use oi_kit_providers::errors::ProviderError;
 use oi_kit_providers::thinking::{ThinkingEffort, ThinkingEffortSupport};
 use oi_kit_providers::typesafe::{TypeSafeProvider, TYPESAFE_DEFAULT_HOST, TYPESAFE_DEFAULT_MODEL};
-use rmcp::model::{ElicitationAction, Tool};
+use rmcp::model::{DetailedTask, ElicitationAction, Tool};
 use rmcp::model::{ErrorCode, ErrorData};
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -343,6 +344,7 @@ pub struct StateMachineServices {
     pub goose_platform: GoosePlatform,
     pub disable_session_naming: bool,
     pub runtime: SessionRuntime,
+    pub task_manager: Arc<TaskManager>,
 
     pub extension_manager: Arc<ExtensionManager>,
     pub platform_extensions: PlatformExtensions,
@@ -528,16 +530,18 @@ impl StateMachineServices {
         ToolCallResult {
             result: Box::new(
                 async move {
-                    let mut result = inner.await?;
-                    if let Some(mutation) = ExtensionMutation::take(&mut result) {
-                        services
-                            .apply_extension_mutation(mutation, &session_id)
-                            .await
-                            .map_err(|e| {
-                                ErrorData::new(ErrorCode::INTERNAL_ERROR, e.to_string(), None)
-                            })?;
+                    let mut outcome = inner.await?;
+                    if let ToolCallOutcome::Complete(result) = &mut outcome {
+                        if let Some(mutation) = ExtensionMutation::take(result) {
+                            services
+                                .apply_extension_mutation(mutation, &session_id)
+                                .await
+                                .map_err(|e| {
+                                    ErrorData::new(ErrorCode::INTERNAL_ERROR, e.to_string(), None)
+                                })?;
+                        }
                     }
-                    Ok(result)
+                    Ok(outcome)
                 }
                 .boxed(),
             ),
@@ -584,10 +588,12 @@ impl StateMachineServices {
         let mut default_client = client_context(&config.goose_platform, None);
         default_client.capabilities.elicitation_handler = config.elicitation_handler;
         default_client.capabilities.protocol_version = config.mcp_protocol_version;
+        let task_manager = Arc::new(TaskManager::new());
         let services = Arc::new(Self {
             extension_manager: Arc::new(ExtensionManager::new(
                 config.session_manager.clone(),
                 default_client,
+                Arc::clone(&task_manager),
             )),
             platform_extensions: PlatformExtensions::default(),
             tool_inspection_manager: Self::create_tool_inspection_manager(
@@ -602,6 +608,7 @@ impl StateMachineServices {
             goose_platform: config.goose_platform,
             disable_session_naming: config.disable_session_naming,
             runtime: SessionRuntime::new(config.max_sessions),
+            task_manager,
             hook_manager: config.hooks.unwrap_or_else(|| {
                 crate::hooks::HookManager::load(std::env::current_dir().ok().as_deref())
             }),
@@ -612,10 +619,55 @@ impl StateMachineServices {
             .runtime
             .runs
             .set_services(Arc::downgrade(&services));
+        services
+            .extension_manager
+            .set_services(Arc::downgrade(&services));
         if let Some(scheduler) = &services.scheduler {
             scheduler.run_jobs_on(&services);
         }
         services
+    }
+
+    pub(crate) fn handle_task_status_notification(
+        self: &Arc<Self>,
+        extension: &str,
+        task: DetailedTask,
+    ) {
+        let session_ids = self.task_manager.record_notification(extension, task);
+        for session_id in session_ids {
+            self.wake_session_for_task(&session_id);
+        }
+    }
+
+    fn wake_session_for_task(self: &Arc<Self>, session_id: &str) {
+        if self.runtime.is_busy(session_id) {
+            return;
+        }
+        let services = Arc::clone(self);
+        let session_id = session_id.to_string();
+        tokio::spawn(async move {
+            let kickoff = Message::user()
+                .with_text("A background task sent an update. Review it and continue.")
+                .agent_only();
+            let config = SessionConfig {
+                id: session_id.clone(),
+                schedule_id: None,
+                max_turns: None,
+            };
+            match services.reply(kickoff, config, None).await {
+                Ok(mut stream) => {
+                    while let Some(event) = stream.next().await {
+                        if let Err(error) = event {
+                            warn!(%session_id, %error, "task notification turn failed");
+                            break;
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(%session_id, %error, "could not start task notification turn");
+                }
+            }
+        });
     }
 
     pub async fn steer(&self, session_id: &str, message: Message) -> Result<()> {
@@ -750,6 +802,7 @@ impl StateMachineServices {
 
     async fn release(&self, session_id: &str) {
         self.runtime.forget(session_id);
+        self.task_manager.forget_session(session_id);
         self.session_manager
             .action_required()
             .forget_forwarded_from(session_id);
@@ -1267,6 +1320,7 @@ impl StateMachineServices {
         let services = Arc::clone(self);
         let turn_end = TurnEnd {
             services: Arc::clone(self),
+            session_id: session_id.clone(),
             turn_guard: Some(turn_guard),
             cancel: cancel.clone(),
         };
@@ -1669,14 +1723,19 @@ impl StateMachineServices {
 /// the session and trims what went over the limit while every session was busy.
 struct TurnEnd {
     services: Arc<StateMachineServices>,
+    session_id: String,
     turn_guard: Option<ActiveTurnGuard>,
     cancel: CancellationToken,
 }
 
 impl TurnEnd {
     async fn finish(&mut self) {
+        let session_id = self.session_id.clone();
         drop(self.turn_guard.take());
         self.services.trim_sessions().await;
+        if self.services.task_manager.has_events(&session_id) {
+            self.services.wake_session_for_task(&session_id);
+        }
     }
 }
 
